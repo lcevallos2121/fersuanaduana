@@ -130,6 +130,67 @@ async function geminiJSON(parts: any[], model: string, key: string, maxTokens: n
   throw new Error("ia-agotado:" + lastErr);
 }
 
+function chunk<T>(arr: T[], n: number): T[][] {
+  const out: T[][] = [];
+  for (let i = 0; i < arr.length; i += n) out.push(arr.slice(i, i + n));
+  return out;
+}
+
+// Ejecuta fn sobre el arreglo con concurrencia limitada (no saturar IA/BD ni el tiempo).
+async function mapLimit<T, R>(arr: T[], limit: number, fn: (x: T, i: number) => Promise<R>): Promise<R[]> {
+  const res: R[] = new Array(arr.length);
+  let idx = 0;
+  async function worker() {
+    while (idx < arr.length) {
+      const cur = idx++;
+      res[cur] = await fn(arr[cur], cur);
+    }
+  }
+  await Promise.all(Array.from({ length: Math.max(1, Math.min(limit, arr.length)) }, worker));
+  return res;
+}
+
+// Extrae los ítems de un invoice en texto (Excel). Procesa por lotes para no
+// exceder el límite de salida del modelo ni el tiempo máximo de la función.
+async function extractFromText(texto: string, model: string, key: string) {
+  const raw = texto.split("\n").map((l) => l.trim()).filter((l) => l && !l.startsWith("# Hoja"));
+  if (!raw.length) return { cabecera: {} as any, items: [] as any[] };
+  const header = raw[0];
+  const dataRows = raw.slice(1);
+  const base =
+    EXTRACT_PROMPT +
+    "\n\nContenido del invoice. La PRIMERA línea son los ENCABEZADOS de columna; cada línea siguiente es un ÍTEM (celdas separadas por |). El texto puede venir en otro idioma (por ejemplo chino): tradúcelo para entender y clasificar el producto.\n";
+  if (!dataRows.length) {
+    const one = await geminiJSON([{ text: base + texto.slice(0, 30000) }], model, key, 8000);
+    return { cabecera: one.cabecera || {}, items: Array.isArray(one.items) ? one.items : [] };
+  }
+  const groups = chunk(dataRows, 40);
+  const parts = await mapLimit(groups, 3, async (rows) => {
+    try {
+      return await geminiJSON([{ text: base + header + "\n" + rows.join("\n") }], model, key, 8000);
+    } catch {
+      return { items: [] };
+    }
+  });
+  let cabecera: any = {};
+  const items: any[] = [];
+  for (const p of parts) {
+    if (p && (p as any).cabecera && !cabecera.numero_factura) cabecera = { ...cabecera, ...(p as any).cabecera };
+    if (p && Array.isArray((p as any).items)) items.push(...(p as any).items);
+  }
+  return { cabecera, items };
+}
+
+function notasFor(headings: string[], notas: Map<string, { titulo: string; texto: string }>) {
+  return headings
+    .map((h) => {
+      const n = notas.get(h);
+      return n ? `Partida ${h.slice(0, 2)}.${h.slice(2, 4)} — ${n.titulo}\n${n.texto.slice(0, 1500)}` : "";
+    })
+    .filter(Boolean)
+    .join("\n\n");
+}
+
 export async function POST(req: NextRequest) {
   const key = process.env.AI_API_KEY;
   const model = process.env.AI_MODEL || "gemini-flash-lite-latest";
@@ -139,25 +200,32 @@ export async function POST(req: NextRequest) {
   try { body = await req.json(); } catch { return NextResponse.json({ error: "Solicitud inválida" }, { status: 400 }); }
   if (!body.file && !body.texto) return NextResponse.json({ error: "Falta el archivo" }, { status: 400 });
 
-  let parts: any[];
-  if (body.texto && body.texto.trim()) {
-    parts = [{ text: EXTRACT_PROMPT + "\n\nContenido del invoice (extraído de un Excel; cada fila es un ítem):\n" + body.texto.slice(0, 30000) }];
-  } else {
+  const esTexto = Boolean(body.texto && body.texto.trim());
+  let fileParts: any[] = [];
+  if (!esTexto) {
     const comma = body.file!.indexOf(",");
     const b64 = comma >= 0 ? body.file!.slice(comma + 1) : body.file!;
     const mime = body.mime || (body.file!.startsWith("data:") ? body.file!.slice(5, comma).split(";")[0] : "application/pdf");
-    parts = [{ text: EXTRACT_PROMPT }, { inline_data: { mime_type: mime, data: b64 } }];
+    fileParts = [{ text: EXTRACT_PROMPT }, { inline_data: { mime_type: mime, data: b64 } }];
   }
 
   try {
-    // Paso 1: extraer + clasificación inicial
-    const ext = await geminiJSON(parts, model, key, 16000);
-    let items: any[] = Array.isArray(ext.items) ? ext.items : [];
-    const cabecera = ext.cabecera || {};
+    // Paso 1: extraer + clasificación inicial (el Excel se procesa por lotes)
+    let items: any[];
+    let cabecera: any;
+    if (esTexto) {
+      const r = await extractFromText(body.texto!, model, key);
+      items = r.items;
+      cabecera = r.cabecera;
+    } else {
+      const ext = await geminiJSON(fileParts, model, key, 16000);
+      items = Array.isArray(ext.items) ? ext.items : [];
+      cabecera = ext.cabecera || {};
+    }
     if (!items.length) return NextResponse.json({ cabecera, items: [] });
 
     // candidatos reales por grupo + notas explicativas de las partidas
-    const memorias = await Promise.all(items.map((it) => buscarMemoria(`${it.descripcion || ""} ${it.modelo || ""}`)));
+    const memorias = await mapLimit(items, 12, (it) => buscarMemoria(`${it.descripcion || ""} ${it.modelo || ""}`));
     const probeCodes = [
       ...items.map((it: any) => String(it.subpartida || "")),
       ...memorias.flatMap((ms: any[]) => (ms[0] ? [String(ms[0].subpartida)] : [])),
@@ -165,32 +233,32 @@ export async function POST(req: NextRequest) {
     const grupos = await gruposCandidatos(probeCodes);
     const headings = Array.from(new Set(items.map((it) => norm(it.subpartida).slice(0, 4)).filter((h) => h.length === 4)));
     const notas = await fetchNotas(headings);
-    const notasTxt = headings
-      .map((h) => {
-        const n = notas.get(h);
-        return n ? `Partida ${h.slice(0, 2)}.${h.slice(2, 4)} — ${n.titulo}\n${n.texto.slice(0, 1800)}` : "";
-      })
-      .filter(Boolean)
-      .join("\n\n");
 
-    // Paso 2: elegir el código específico real + justificación (guiado por las notas)
+    // Paso 2: elegir el código específico real + justificación (por lotes, guiado por notas)
     const refineInput = items.map((it, i) => ({
       i,
       descripcion: it.descripcion,
       modelo: it.modelo,
       previos: (memorias[i] || []).filter((m: any) => m.score >= 0.35).slice(0, 3).map((m: any) => ({ d: (m.descripcion || "") + (m.modelo ? " / " + m.modelo : ""), sub: m.subpartida })),
-      candidatos: (grupos.get(norm(it.subpartida).slice(0, 6)) || []).slice(0, 25).map((x) => ({ c: x.c, d: x.d })),
+      candidatos: (grupos.get(norm(it.subpartida).slice(0, 6)) || []).slice(0, 18).map((x) => ({ c: x.c, d: x.d })),
     }));
-    const refinePrompt =
-      REFINE_PROMPT +
-      (notasTxt ? "\n\nNOTAS EXPLICATIVAS OFICIALES (criterio principal):\n" + notasTxt : "") +
-      "\n\nÍtems a clasificar:\n" +
-      JSON.stringify(refineInput);
-    let refined: any[] = [];
-    try {
-      const rr = await geminiJSON([{ text: refinePrompt }], model, key, 12000);
-      refined = Array.isArray(rr.items) ? rr.items : [];
-    } catch { refined = []; }
+    const refineGroups = chunk(refineInput, 40);
+    const refinedParts = await mapLimit(refineGroups, 3, async (grp) => {
+      const hs = Array.from(new Set(grp.map((g) => norm(items[g.i].subpartida).slice(0, 4)).filter((h) => h.length === 4)));
+      const nt = notasFor(hs, notas);
+      const refinePrompt =
+        REFINE_PROMPT +
+        (nt ? "\n\nNOTAS EXPLICATIVAS OFICIALES (criterio principal):\n" + nt : "") +
+        "\n\nÍtems a clasificar:\n" +
+        JSON.stringify(grp);
+      try {
+        const rr = await geminiJSON([{ text: refinePrompt }], model, key, 8000);
+        return Array.isArray(rr.items) ? rr.items : [];
+      } catch {
+        return [];
+      }
+    });
+    const refined: any[] = refinedParts.flat();
 
     items = items.map((it, idx) => {
       const rf = refined.find((r) => r.i === idx) || {};

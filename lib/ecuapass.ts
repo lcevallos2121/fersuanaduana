@@ -179,13 +179,21 @@ export function descargarExcel(items: ItemClasificado[], cab: Cabecera) {
   XLSX.writeFile(wb, nombre);
 }
 
-/** Lee un invoice en Excel/CSV y lo convierte a texto (CSV) para clasificar. */
+/** Lee un invoice en Excel/CSV y lo convierte a texto para clasificar:
+ *  una línea por fila (celdas separadas por " | "), sin saltos de línea internos
+ *  (así el servidor puede dividir por filas de forma fiable y procesar por lotes). */
 export async function excelATexto(file: File): Promise<string> {
   const buf = await file.arrayBuffer();
   const wb = XLSX.read(buf, { type: "array" });
-  let out = "";
+  const out: string[] = [];
   wb.SheetNames.forEach((name) => {
-    out += `# Hoja: ${name}\n` + XLSX.utils.sheet_to_csv(wb.Sheets[name]) + "\n";
+    const ws = wb.Sheets[name];
+    const rows = XLSX.utils.sheet_to_json<any[]>(ws, { header: 1, blankrows: false, defval: "" });
+    out.push(`# Hoja: ${name}`);
+    rows.forEach((row) => {
+      const cells = (row as any[]).map((c) => String(c ?? "").replace(/\s*\r?\n\s*/g, " ").trim());
+      if (cells.some((c) => c !== "")) out.push(cells.join(" | "));
+    });
   });
-  return out;
+  return out.join("\n");
 }
